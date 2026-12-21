@@ -95,7 +95,6 @@ and the check image with `make docker-build-ci`.
 ```
 ├── DESCRIPTION                        # Package metadata and dependencies
 ├── NAMESPACE                          # Exported functions (auto-generated)
-├── NEWS.md                            # Changelog
 ├── LICENSE / LICENSE.md               # License information
 ├── Makefile                           # Dev workflow shortcuts (build, run, checks)
 ├── Dockerfile                         # Multi-stage image: app runtime and CI check targets

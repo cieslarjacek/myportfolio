@@ -109,7 +109,40 @@ shows which.
 3. A finding that survives the cold rebuild has no fix in Ubuntu's archive
    yet, or comes from an R package: read `ci_sast_cold.log` in the
    `sast-log` artifact (`gh run download <run> -n sast-log`).
-4. Trivy is pinned by digest in the `Makefile` (`TRIVY_IMAGE`); the refresh
-   procedure is in the comment above it. Never use the `latest` tag: in
-   March 2026 attackers published credential-stealing Trivy images under
-   0.69.4 to 0.69.6 and `latest` (GHSA-69fq-xp46-6x23).
+4. Trivy is pinned by digest in the `Makefile` (`TRIVY_IMAGE`); refresh it
+   with the procedure below.
+
+### Refresh the Trivy image
+
+Never use the `latest` tag, and never take a digest from one registry
+alone. In March 2026 attackers used Aqua's own release pipeline to publish
+credential-stealing Trivy images under 0.69.4 to 0.69.6 and `latest`
+(GHSA-69fq-xp46-6x23, CVE-2026-33634), so a signature from that pipeline
+does not prove a clean image either. This matters because `make ci-sast`
+mounts the Docker socket, in a CI job that holds a GHCR token.
+
+1. Pick the release on <https://github.com/aquasecurity/trivy/releases> and
+   read its notes for flag changes and for the `Total: N (...)` summary
+   line, which the CI SAST gate parses. If that line changes, the gate
+   fails closed (an error, not a pass).
+2. Check that all three registries serve one index digest, and that the
+   image reports the expected version:
+
+   ```bash
+   V=<version>  # e.g. 0.77.0
+   # 1. One index digest on all three registries.
+   for ref in docker.io/aquasec/trivy ghcr.io/aquasecurity/trivy public.ecr.aws/aquasecurity/trivy; do
+     printf '%-36s %s\n' "$ref" \
+       "$(docker buildx imagetools inspect "$ref:$V" | awk '/^Digest:/ {print $2; exit}')"
+   done
+   # 2. The pinned image reports the expected version.
+   DIGEST=$(docker buildx imagetools inspect "aquasec/trivy:$V" | awk '/^Digest:/ {print $2; exit}')
+   [ -n "$DIGEST" ] && docker run --rm "aquasec/trivy:$V@$DIGEST" --version
+   ```
+
+   Read the `Digest:` line: `--format '{{.Manifest.Digest}}'` printed the
+   default `Name:` header on some buildx versions.
+3. Set `TRIVY_IMAGE := aquasec/trivy:<version>@<digest>` in the `Makefile`
+   and run `make ci-sast` on a fresh `make docker-build`.
+4. In the pull request's CI log, check that the scan pulls the new image
+   reference and no longer prints "Version ... of Trivy is now available".

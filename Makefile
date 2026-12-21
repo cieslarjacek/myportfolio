@@ -120,7 +120,7 @@ ci-linting:
 		2>&1 | tee ci_linting.log
 
 ## Refresh the pin by digest - never pull `latest`.
-## Refresh procedure: docs/ci-cd.md, "xxx".
+## Refresh procedure: docs/ci-cd.md, "Refresh the Trivy image".
 TRIVY_IMAGE := aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
 
 ## CI pipeline uses "ci_sast_warm.log" and "ci_sast_cold.log".
