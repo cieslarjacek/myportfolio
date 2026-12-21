@@ -35,8 +35,11 @@ One `Dockerfile`, five stages, each with one purpose:
 | `make docker-build` | Builds the `runtime` target as `myportfolio-dev` (warm, uses the layer cache). |
 | `make docker-rebuild` | Same, without the cache (cold). |
 | `make docker-build-ci` | Builds the `ci` target as `myportfolio-ci`. |
-| `make ci-linting`, `make ci-coverage`, `make ci-unit-tests` | Run the R checks in the `ci` image. |
+| `make ci-linting`, `make ci-unit-tests`, `make ci-coverage` | Run the R checks in the `ci` image. |
 | `make ci-sast` | Scans `myportfolio-dev` with Trivy. |
+| `make ci-pipeline-lint` | Lints workflows (actionlint, zizmor), the `Dockerfile` (hadolint) and `scripts/*.sh` (ShellCheck). |
+| `make ci-checks-only` | All of the checks above, on the images already built. |
+| `make ci-all` | Builds both images, then runs `ci-checks-only`. |
 | `make run-app` | Opens the SSH tunnel and starts the app from `myportfolio-dev` (needs `dev.env` with `LOCAL_RUN=false`). |
 
 Check a fresh image:
@@ -100,6 +103,9 @@ shows which.
 3. Diagnose a cache miss: count the `CACHED` steps in the build log
    (`docker_build.log`); the first step that is not cached is the one whose
    input changed.
+4. Cache exports use `ignore-error=true`: a failed export (for example
+   with the read-only token of a Dependabot pull request) only makes the
+   next build slower.
 
 ### Vulnerability scan (Trivy)
 
@@ -146,3 +152,104 @@ mounts the Docker socket, in a CI job that holds a GHCR token.
    and run `make ci-sast` on a fresh `make docker-build`.
 4. In the pull request's CI log, check that the scan pulls the new image
    reference and no longer prints "Version ... of Trivy is now available".
+
+## CI pipeline (`ci.yaml`)
+
+Runs on pull requests into `develop` and `release/X.X.X`.
+
+### Branch rules
+
+| Source branch | Target | Jobs | Version format | Pushes |
+|---|---|---|---|---|
+| `feature/*` | `develop` | all | `X.X.X.XXXX` | `myportfolio-dev` |
+| `dependabot/*` | `develop` | all except "Push image" | `X.X.X.XXXX` | nothing |
+| `release/*` | `develop` | "Check pull request" only | not checked | nothing |
+| `bugfix/*`, `hotfix/*` | `release/X.X.X` | all | `X.X.X` | `myportfolio-test` |
+
+Any other source branch fails "Check pull request". The version check is
+`scripts/check-version.sh <development|release> <version>`.
+
+### Jobs
+
+1. **Check pull request**: branch rule, version format, TruffleHog secret
+   scan of the pull request's commits.
+2. Then in parallel:
+   1. **Build and scan image**: the composite action
+      `.github/actions/build-and-scan` (warm build, Trivy, one cold rebuild
+      on fixable findings, final scan). Logs: artifact `sast-log`.
+   2. **Run R checks**: builds the `ci` target, then `make ci-linting`,
+      `make ci-unit-tests` and `make ci-coverage`. Each check runs even if
+      an earlier one failed. Logs: artifact `r-checks-log`.
+   3. **Lint pipeline**: `make ci-pipeline-lint`.
+3. **Push image**: after all three pass, rebuilds `runtime` from the layer
+   cache and pushes `:<version>`, `:<commit>` and `:latest`. CD deploys
+   that image after the merge. (Temporary: CD will build the image itself.)
+
+The unit-test gate (`ci/unittests.R`) runs the whole testthat suite with
+`NOT_CRAN=true`, so snapshot tests run too. It fails on any failed test or
+error, and when no test ran.
+
+When a job or step is renamed, update the required status checks of the
+branch protection rules (Settings, Branches) to the new names.
+
+### Reading a run
+
+1. Step list: in "Build and scan image", "Scan image (warm)" always shows
+   success (`continue-on-error`). "Decide on a cold rebuild" showing success
+   instead of skipped means the warm scan found fixable issues and the cold
+   path ran.
+2. `gh run view <run> --log` can return no usable text. Read one job's log
+   through the API instead:
+
+   ```bash
+   repo=cieslarjacek/myportfolio
+   # Job ID of the job, then its plain-text log.
+   job=$(gh run view <run> --repo "$repo" --json jobs \
+     --jq '.jobs[] | select(.name == "Check pull request") | .databaseId')
+   gh api "repos/${repo}/actions/jobs/${job}/logs" | less
+   ```
+
+3. Download an artifact: `gh run download <run> --repo "$repo" -n sast-log`.
+
+### Dependabot
+
+1. `github-actions` (grouped) and `docker` (base image digest; patch
+   updates only) run weekly, with a 7-day cooldown after each release.
+2. Dependabot pull requests run every check but push no image.
+
+### Bump TruffleHog
+
+The action's scanner image defaults to `latest`, so the step pins it with
+`version: <X.Y.Z>@sha256:<digest>`. Dependabot bumps only the action SHA:
+ship each bump from a `feature/*` branch with both the action pin and the
+`version:` value, then close the Dependabot pull request as superseded.
+Apply a Dependabot pull request's pin lines to a fresh branch with
+`gh pr diff <n> --repo <repo> | git apply`.
+
+```bash
+V=<X.Y.Z>
+# 1. The pinned SHA must equal the commit of the release tag.
+git ls-remote https://github.com/trufflesecurity/trufflehog \
+  "refs/tags/v${V}" "refs/tags/v${V}^{}" | tail -n 1
+# 2. Index digest of the matching scanner image.
+docker buildx imagetools inspect "ghcr.io/trufflesecurity/trufflehog:${V}" | grep -m1 '^Digest:'
+# 3. The digest really is that scanner version (expect: trufflehog X.Y.Z).
+docker run --rm "ghcr.io/trufflesecurity/trufflehog:${V}@sha256:<digest>" --version
+```
+
+In the pull request's CI log, "Scan for committed secrets" must pull the
+new digest and print `"trufflehog_version": "X.Y.Z"`.
+
+### Refresh a pinned tool image
+
+The pipeline linters (`ACTIONLINT_IMAGE`, `ZIZMOR_IMAGE`, `HADOLINT_IMAGE`,
+`SHELLCHECK_IMAGE` in the `Makefile`) are pinned by digest:
+
+```bash
+# Index digest of the new tag (here hadolint 2.17.0), then a smoke test.
+docker buildx imagetools inspect hadolint/hadolint:v2.17.0 | awk '/^Digest:/ {print $2; exit}'
+docker run --rm "hadolint/hadolint:v2.17.0@sha256:<digest>" hadolint --version
+```
+
+Update the pin, run `make ci-pipeline-lint`, and fix or explain any new
+finding in the same change. zizmor's settings are in `.github/zizmor.yml`.

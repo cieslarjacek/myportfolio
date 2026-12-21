@@ -1,0 +1,76 @@
+name: Build and scan image
+description: >
+  Builds the runtime image with the shared GHCR layer cache and gates it on a
+  Trivy scan. Fixable HIGH/CRITICAL findings in a warm build trigger ONE cold
+  rebuild (which also refreshes the cache) and a final scan that decides the
+  result. The caller checks out the repository, sets up Buildx and logs in to
+  GHCR first.
+
+inputs:
+  env-name:
+    description: Target environment (dev or test); names the image myportfolio-<env-name>.
+    required: true
+  log-retention-days:
+    description: Retention of the uploaded SAST logs, in days.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Build image (warm)
+      shell: bash
+      env:
+        ENV_NAME: ${{ inputs.env-name }}
+      run: make docker-build ENV_NAME="$ENV_NAME"
+
+    # Always "success" in the step list; the gate below reads its log.
+    - name: Scan image (warm)
+      id: scan-warm
+      continue-on-error: true
+      shell: bash
+      env:
+        ENV_NAME: ${{ inputs.env-name }}
+      run: make ci-sast ENV_NAME="$ENV_NAME" SAST_LOGFILE=ci_sast_warm.log
+
+    # Fixable findings ("Total: N" with N > 0) may come from stale cached
+    # layers, so they earn one cold rebuild. Any other Trivy failure, or a
+    # changed summary format, fails closed.
+    - name: Decide on a cold rebuild
+      id: gate
+      if: steps.scan-warm.outcome == 'failure'
+      shell: bash
+      run: |
+        if grep -qE '^Total: [1-9]' ci_sast_warm.log; then
+          echo "::warning::Fixable HIGH/CRITICAL findings in cached layers - one cold rebuild follows."
+          echo "rebuild=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Trivy failed without vulnerability findings - see ci_sast_warm.log."
+          exit 1
+        fi
+
+    - name: Rebuild image (cold)
+      if: steps.gate.outputs.rebuild == 'true'
+      shell: bash
+      env:
+        ENV_NAME: ${{ inputs.env-name }}
+      run: make docker-rebuild ENV_NAME="$ENV_NAME"
+
+    - name: Scan image (cold)
+      if: steps.gate.outputs.rebuild == 'true'
+      shell: bash
+      env:
+        ENV_NAME: ${{ inputs.env-name }}
+      run: make ci-sast ENV_NAME="$ENV_NAME" SAST_LOGFILE=ci_sast_cold.log
+
+    - name: Upload build and scan logs
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: sast-log
+        path: |
+          docker_build.log
+          docker_rebuild.log
+          ci_sast_warm.log
+          ci_sast_cold.log
+        if-no-files-found: ignore
+        retention-days: ${{ inputs.log-retention-days }}

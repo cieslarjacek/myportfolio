@@ -2,144 +2,126 @@ name: CI Pipeline
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
     branches:
       - develop
       - release/*
-  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref }}
   cancel-in-progress: true
 
-# Least-privilege default for every job. Jobs that need more raise it locally:
-#   build / push  -> packages: write (GHCR image and buildx registry cache)
-#   cleanup       -> contents: write (deletes the merged branch)
+# Least-privilege default. Jobs that write the GHCR layer cache or push the
+# image raise it to "packages: write" locally.
 permissions:
   contents: read
 
-# Pipeline logic:
-#   feature/* >>> develop       : full CI, version format X.X.X.XXXX, push as myportfolio-dev
-#   release/* >>> develop       : preflight only, no deploy
-#   bugfix/*  >>> release/X.X.X : full CI, version format X.X.X, push as myportfolio-test
-#   hotfix/*  >>> release/X.X.X : full CI, version format X.X.X, push as myportfolio-test
+env:
+  # The Makefile switches to plain "docker" and the GHCR cache when CI is set.
+  CI: true
+
+# Pipeline logic (source branch >>> target branch):
+#   feature/*    >>> develop       : all checks, version X.X.X.XXXX, push myportfolio-dev
+#   dependabot/* >>> develop       : all checks, no push (the version is not bumped)
+#   release/*    >>> develop       : "Check pull request" only, no push
+#   bugfix/*     >>> release/X.X.X : all checks, version X.X.X, push myportfolio-test
+#   hotfix/*     >>> release/X.X.X : all checks, version X.X.X, push myportfolio-test
+#
+# After "Check pull request", three jobs run in parallel: "Build and scan
+# image", "Run R checks" and "Lint pipeline". "Push image" waits for all three.
 
 jobs:
-  # 0. Pre-flight
-  preflight:
-    name: Pre-flight checks
+  check-pull-request:
+    name: Check pull request
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    if: |
-      github.event.action != 'closed' &&
-      (
-        (github.base_ref == 'develop' && (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'release/'))) ||
-        (startsWith(github.base_ref, 'release/') && (startsWith(github.head_ref, 'bugfix/') || startsWith(github.head_ref, 'hotfix/')))
-      )
+    timeout-minutes: 10
+    outputs:
+      env_name: ${{ steps.target.outputs.env_name }}
+      run_checks: ${{ steps.target.outputs.run_checks }}
+      push_image: ${{ steps.target.outputs.push_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Validate source branch
+      # Decides the target environment and which later jobs run. Branch names
+      # are untrusted input: they reach the script through env only.
+      - name: Check branch rule and pick target
+        id: target
         env:
           BASE: ${{ github.base_ref }}
           BRANCH: ${{ github.head_ref }}
         run: |
+          set -euo pipefail
+          run_checks=true
+          push_image=true
           if [[ "$BASE" == "develop" ]]; then
-            if [[ ! "$BRANCH" =~ ^(feature|release)/.+ ]]; then
-              echo "PRs to 'develop' must originate from 'feature/*' or 'release/*'."
-              exit 1
-            fi
-          elif [[ "$BASE" =~ ^release/.+ ]]; then
+            env_name="dev"
+            stage="development"
+            case "$BRANCH" in
+              feature/*) ;;
+              dependabot/*) push_image=false ;;
+              release/*) run_checks=false; push_image=false ;;
+              *)
+                echo "::error::PRs into 'develop' must come from 'feature/*', 'release/*' or 'dependabot/*'."
+                exit 1
+                ;;
+            esac
+          elif [[ "$BASE" == release/* ]]; then
+            env_name="test"
+            stage="release"
             if [[ ! "$BRANCH" =~ ^(bugfix|hotfix)/.+ ]]; then
-              echo "PRs to 'release/X.X.X' must originate from 'bugfix/*' or 'hotfix/*'."
+              echo "::error::PRs into 'release/X.X.X' must come from 'bugfix/*' or 'hotfix/*'."
               exit 1
             fi
+          else
+            echo "::error::No pipeline for PRs into '${BASE}'."
+            exit 1
           fi
-          echo "Branch '$BRANCH' to '$BASE' is valid."
+          echo "Branch '${BRANCH}' into '${BASE}' is valid."
+          {
+            echo "env_name=${env_name}"
+            echo "stage=${stage}"
+            echo "run_checks=${run_checks}"
+            echo "push_image=${push_image}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check version format
+        if: steps.target.outputs.run_checks == 'true'
+        env:
+          STAGE: ${{ steps.target.outputs.stage }}
+        run: |
+          set -euo pipefail
+          version=$(grep '^Version:' DESCRIPTION | cut -d ' ' -f2)
+          bash scripts/check-version.sh "$STAGE" "$version"
 
       - name: Scan for committed secrets
-        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+        uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821 # v3.100.2
         with:
           path: ./
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
           extra_args: --only-verified
-          version: 3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452
+          # The action's scanner image defaults to "latest"; pin it by digest.
+          version: 3.100.2@sha256:95a65156437eb1a8c5504806f2cea2052a2d0ca08d105a44eae22017fe979332
 
-  # 1. Docker build + SAST gate
-  # SAST (Static Application Security Testing) gate logic:
-  #   1. Warm build (shared GHCR layer cache) -> Trivy scan.
-  #   2. Fixable HIGH/CRITICAL findings -> ONE cold no cache rebuild
-  #      (and refreshment of the shared cache for later PRs) -> final Trivy scan.
-  #   3. The final scan decides the job. No retries beyond that, no re-triggers.
-  build:
-    name: Docker build and SAST
-    needs: preflight
+  build-and-scan-image:
+    name: Build and scan image
+    needs: check-pull-request
+    if: needs.check-pull-request.outputs.run_checks == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
-      packages: write
-    if: |
-      (github.base_ref == 'develop' && startsWith(github.head_ref, 'feature/')) ||
-      (startsWith(github.base_ref, 'release/') && (startsWith(github.head_ref, 'bugfix/') || startsWith(github.head_ref, 'hotfix/')))
-    env:
-      CI: true
-    outputs:
-      app_name: ${{ steps.app_specs.outputs.app_name }}
-      app_version: ${{ steps.app_specs.outputs.app_version }}
-      env_name: ${{ steps.app_specs.outputs.env_name }}
-      image_name: ${{ steps.app_specs.outputs.image_name }}
-      cold_rebuild: ${{ steps.sast_gate.outputs.rebuild == 'true' }}
+      packages: write # GHCR layer cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Extract APP specs
-        id: app_specs
-        run: |
-          APP_NAME=$(grep '^Package:' DESCRIPTION | cut -d ' ' -f2)
-          APP_VERSION=$(grep '^Version:' DESCRIPTION | cut -d ' ' -f2)
-
-          if [[ "${{ github.base_ref }}" == "develop" ]]; then
-            ENV_NAME="dev"
-          elif [[ "${{ github.base_ref }}" =~ ^release/.+ ]]; then
-            ENV_NAME="test"
-          fi
-
-          IMAGE_NAME="${APP_NAME}-${ENV_NAME}"
-          CI_IMAGE_NAME="${APP_NAME}-ci"
-          echo "app_name=$APP_NAME" >> $GITHUB_OUTPUT
-          echo "app_version=$APP_VERSION" >> $GITHUB_OUTPUT
-          echo "env_name=$ENV_NAME" >> $GITHUB_OUTPUT
-          echo "image_name=$IMAGE_NAME" >> $GITHUB_OUTPUT
-          echo "ci_image_name=$CI_IMAGE_NAME" >> $GITHUB_OUTPUT
-          echo "ENV_NAME=$ENV_NAME" >> $GITHUB_ENV
-
-      - name: Validate version format
-        run: |
-          BASE="${{ github.base_ref }}"
-          VERSION="${{ steps.app_specs.outputs.app_version }}"
-
-          if [[ "$BASE" == "develop" ]]; then
-            if ! echo "${VERSION}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "Invalid version: '${VERSION}' - feature/* requires X.X.X.XXXX format"
-              exit 1
-            fi
-          elif [[ "$BASE" =~ ^release/.+ ]]; then
-            if ! echo "${VERSION}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "Invalid version: '${VERSION}' - bugfix/* and hotfix/* require X.X.X format"
-              exit 1
-            fi
-          fi
-          echo "Version '${VERSION}' is valid."
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -148,188 +130,102 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build production image (warm)
-        run: make docker-build ENV_NAME="${ENV_NAME}"
-
-      - name: SAST check (warm image)
-        id: sast_warm
-        continue-on-error: true
-        run: make ci-sast ENV_NAME="${ENV_NAME}" SAST_LOGFILE=ci_sast_warm.log
-
-      - name: SAST gate
-        id: sast_gate
-        if: steps.sast_warm.outcome == 'failure'
-        run: |
-          if grep -qE '^Total: [1-9]' ci_sast_warm.log; then
-            echo "::warning::Fixable HIGH/CRITICAL findings in cached layers - one cold rebuild follows."
-            echo "rebuild=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::Trivy failed without vulnerability findings - see ci_sast_warm.log."
-            exit 1
-          fi
-
-      - name: Rebuild production image from scratch (cold)
-        if: steps.sast_gate.outputs.rebuild == 'true'
-        run: make docker-rebuild ENV_NAME="${ENV_NAME}"
-
-      - name: SAST check (cold image)
-        if: steps.sast_gate.outputs.rebuild == 'true'
-        run: make ci-sast ENV_NAME="${ENV_NAME}" SAST_LOGFILE=ci_sast_cold.log
-
-      - name: Upload SAST logs
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+      - name: Build and scan image
+        uses: ./.github/actions/build-and-scan
         with:
-          name: sast-log
+          env-name: ${{ needs.check-pull-request.outputs.env_name }}
+          log-retention-days: ${{ vars.LOG_RETENTION_PERIOD }}
+
+  run-r-checks:
+    name: Run R checks
+    needs: check-pull-request
+    if: needs.check-pull-request.outputs.run_checks == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # GHCR layer cache of the ci target
+    env:
+      ENV_NAME: ${{ needs.check-pull-request.outputs.env_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build CI image
+        run: make docker-build-ci ENV_NAME="$ENV_NAME"
+
+      # Each check runs even when an earlier one failed, so one run reports
+      # every problem; the job fails if any of them failed.
+      - name: Lint R code
+        run: make ci-linting
+
+      - name: Run unit tests
+        if: ${{ !cancelled() }}
+        run: make ci-unit-tests
+
+      - name: Check test coverage
+        if: ${{ !cancelled() }}
+        run: make ci-coverage
+
+      - name: Upload check logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r-checks-log
           path: |
-            ci_sast_warm.log
-            ci_sast_cold.log
-            docker_rebuild.log
+            ci_linting.log
+            ci_unittests.log
+            ci_coverage.log
           if-no-files-found: ignore
           retention-days: ${{ vars.LOG_RETENTION_PERIOD }}
 
-      - name: Build CI image
-        run: make docker-build-ci ENV_NAME="${ENV_NAME}"
-
-      - name: Upload build log
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: docker-build-log
-          path: docker_build.log
-          retention-days: ${{ vars.LOG_RETENTION_PERIOD }}
-
-      - name: Save production image for push job
-        run: |
-          docker save ${{ steps.app_specs.outputs.image_name }} \
-            | gzip > /tmp/image.tar.gz
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: docker-image
-          path: /tmp/image.tar.gz
-          retention-days: ${{ vars.IMAGE_RETENTION_PERIOD }}
-
-      - name: Save CI image for check jobs
-        run: |
-          docker save ${{ steps.app_specs.outputs.ci_image_name }} \
-            | gzip > /tmp/image-ci.tar.gz
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: docker-image-ci
-          path: /tmp/image-ci.tar.gz
-          retention-days: ${{ vars.IMAGE_RETENTION_PERIOD }}
-
-  # 2. Linting
-  linting:
-    name: Linting check
-    needs: build
+  lint-pipeline:
+    name: Lint pipeline
+    needs: check-pull-request
+    if: needs.check-pull-request.outputs.run_checks == 'true'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: docker-image-ci
-          path: /tmp
+      - name: Lint workflows, Dockerfile and shell scripts
+        run: make ci-pipeline-lint
 
-      - name: Load CI image
-        run: docker load < /tmp/image-ci.tar.gz
-
-      - name: Run linting check
-        run: make ci-linting
-
-      - name: Upload linting log
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: linting-log
-          path: ci_linting.log
-          retention-days: ${{ vars.LOG_RETENTION_PERIOD }}
-
-  # 3. Coverage
-  coverage:
-    name: Coverage check
-    needs: build
+  # Temporary: CD deploys the image this job pushes. It moves to CD (build
+  # once after merge, with attestations) in a later change.
+  push-image:
+    name: Push image
+    needs: [check-pull-request, build-and-scan-image, run-r-checks, lint-pipeline]
+    if: needs.check-pull-request.outputs.push_image == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
+      packages: write # image push and GHCR layer cache
+    env:
+      ENV_NAME: ${{ needs.check-pull-request.outputs.env_name }}
+      REGISTRY_OWNER: ${{ github.repository_owner }}
+      COMMIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: docker-image-ci
-          path: /tmp
-
-      - name: Load CI image
-        run: docker load < /tmp/image-ci.tar.gz
-
-      - name: Run coverage check
-        run: make ci-coverage
-
-      - name: Upload coverage log
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: coverage-log
-          path: ci_coverage.log
-          retention-days: ${{ vars.LOG_RETENTION_PERIOD }}
-
-  # 4. Unit tests
-  unit-tests:
-    name: Unit tests check
-    needs: [linting, coverage]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: docker-image-ci
-          path: /tmp
-
-      - name: Load CI image
-        run: docker load < /tmp/image-ci.tar.gz
-
-      - name: Run unit tests check
-        run: make ci-unit-tests
-
-      - name: Upload unit test log
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: unit-tests-log
-          path: ci_unittests.log
-          retention-days: ${{ vars.LOG_RETENTION_PERIOD }}
-
-  # 5. Push production image to GHCR
-  push:
-    name: Push image to GHCR
-    needs: [build, unit-tests]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: docker-image
-          path: /tmp
-
-      - name: Load production image
-        run: docker load < /tmp/image.tar.gz
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -338,73 +234,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tag and push to GHCR
+      # Rebuilds from the layer cache that "Build and scan image" just wrote
+      # (after a cold rebuild, the scanned layers), instead of passing the
+      # image between jobs as an artifact.
+      - name: Build image from cache
+        run: make docker-build ENV_NAME="$ENV_NAME"
+
+      - name: Tag and push image
         run: |
-          APP_VERSION="${{ needs.build.outputs.app_version }}"
-          IMAGE_NAME="${{ needs.build.outputs.image_name }}"
-          TARGET="ghcr.io/${{ github.repository_owner }}/${IMAGE_NAME}"
-
-          docker tag ${IMAGE_NAME} ${TARGET}:${APP_VERSION}
-          docker tag ${IMAGE_NAME} ${TARGET}:${{ github.sha }}
-          docker tag ${IMAGE_NAME} ${TARGET}:latest
-          docker push ${TARGET}:${APP_VERSION}
-          docker push ${TARGET}:${{ github.sha }}
-          docker push ${TARGET}:latest
-
-  # 6. Report
-  report:
-    name: Report
-    needs: [build, unit-tests, push]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    if: always()
-    steps:
-      - name: Download all logs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: logs/
-
-      - name: Write job summary
-        env:
-          COLD_REBUILD: ${{ needs.build.outputs.cold_rebuild }}
-          PUSH_RESULT: ${{ needs.push.result }}
-        run: |
-          cat << EOF >> "$GITHUB_STEP_SUMMARY"
-          ## CI Pipeline Summary
-
-          | Stage          | Log                                      |
-          |----------------|------------------------------------------|
-          | Docker build   | \`docker_build.log\`                     |
-          | SAST (warm)    | \`ci_sast_warm.log\`                     |
-          | Cold rebuild   | ${COLD_REBUILD} (\`docker_rebuild.log\`) |
-          | SAST (rebuilt) | \`ci_sast_cold.log\`                     |
-          | Linting        | \`ci_linting.log\`                       |
-          | Coverage       | \`ci_coverage.log\`                      |
-          | Unit tests     | \`ci_unittests.log\`                     |
-          | GHCR push      | ${PUSH_RESULT}                           |
-          EOF
-
-  # 7. Cleanup - delete short-lived branch after merge
-  cleanup:
-    name: Delete merged branch
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    if: |
-      github.event.action == 'closed' &&
-      github.event.pull_request.merged == true &&
-      (startsWith(github.head_ref, 'feature/') ||
-       startsWith(github.head_ref, 'bugfix/')  ||
-       startsWith(github.head_ref, 'hotfix/'))
-    steps:
-      - name: Delete branch
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            await github.rest.git.deleteRef({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              ref: `heads/${context.payload.pull_request.head.ref}`
-            });
+          set -euo pipefail
+          app_name=$(grep '^Package:' DESCRIPTION | cut -d ' ' -f2)
+          app_version=$(grep '^Version:' DESCRIPTION | cut -d ' ' -f2)
+          image_name="${app_name}-${ENV_NAME}"
+          target="ghcr.io/${REGISTRY_OWNER}/${image_name}"
+          for tag in "$app_version" "$COMMIT_SHA" latest; do
+            docker tag "$image_name" "${target}:${tag}"
+            docker push "${target}:${tag}"
+          done

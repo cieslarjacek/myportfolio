@@ -1,0 +1,9 @@
+# zizmor configuration ("make ci-pipeline-lint").
+rules:
+  # zizmor prefers GitHub's "$/..." self-repository syntax for in-repo actions
+  # and reusable workflows, but actionlint 1.7.12 rejects it as an invalid
+  # action reference. Keep "./..." until actionlint supports it.
+  self-repository:
+    ignore:
+      - ci.yaml
+      - cd.yaml
