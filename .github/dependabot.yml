@@ -8,6 +8,8 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     # Group the routine bumps into one PR.
     groups:
       github-actions:
@@ -18,3 +20,23 @@ updates:
       - github-actions
     commit-message:
       prefix: "ci"
+
+  # Base image of the Dockerfile ("FROM ...@sha256:"). Only digest updates of
+  # the pinned tag and patch releases: a new R minor version also changes the
+  # Ubuntu release, so it is a deliberate change, not a routine bump.
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+    labels:
+      - dependencies
+      - docker
+    commit-message:
+      prefix: "build"

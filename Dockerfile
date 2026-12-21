@@ -30,6 +30,8 @@ ARG APP_UID=10001
 #   libuv1t64                                fs
 #   libxml2                                  xml2
 # curl is used by HEALTHCHECK.
+# Not version-pinned: Ubuntu drops superseded versions, so pins break builds.
+# hadolint ignore=DL3008
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes --no-install-recommends \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \

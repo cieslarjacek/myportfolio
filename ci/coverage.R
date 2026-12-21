@@ -1,9 +1,9 @@
 message("Running COVERAGE check...")
-out <- covr::package_coverage()
-actual_coverage <- covr::percent_coverage(out)
+package_coverage <- covr::package_coverage()
+actual_coverage <- covr::percent_coverage(package_coverage)
 expected_coverage <- 80
 
-print(out)
+print(package_coverage)
 Sys.sleep(1)
 if (actual_coverage < expected_coverage) {
   message("Coverage BELOW threshold: ", expected_coverage, "%")

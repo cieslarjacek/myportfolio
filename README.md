@@ -136,6 +136,7 @@ and the check image with `make docker-build-ci`.
 │   └── sast.R                         # Dependency vulnerability scan (oysteR, disabled)
 │
 └── scripts/                           # Utility scripts
+    ├── check-version.sh               # Check the version format (CI)
     ├── env-value.sh                   # Read one setting from an env file
     └── ssh-tunnel.sh                  # Open/close the SSH tunnel for local runs
 ```

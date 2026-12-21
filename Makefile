@@ -30,15 +30,20 @@ endif
 ## Locally the cache flags are empty, so builds use the local BuildKit cache.
 ## In CI each target reads and writes its own shared GHCR cache; one ref per
 ## target, because a cache export replaces the previous one at the same ref.
+## "ignore-error=true": a failed cache export (e.g. the read-only token of a
+## Dependabot pull request) only makes the next build slower, so it must not
+## fail this one.
 ifdef CI
   GHCR_CACHE_IMAGE := \
   	ghcr.io/$(shell echo $$GITHUB_REPOSITORY)/$(IMAGE_NAME):buildcache
   GHCR_CI_CACHE_IMAGE := $(GHCR_CACHE_IMAGE)-ci
   BUILDX_CACHE_FROM := --cache-from type=registry,ref=$(GHCR_CACHE_IMAGE)
-  BUILDX_CACHE_TO := --cache-to type=registry,ref=$(GHCR_CACHE_IMAGE),mode=max
+  BUILDX_CACHE_TO := \
+  	--cache-to type=registry,ref=$(GHCR_CACHE_IMAGE),mode=max,ignore-error=true
   BUILDX_CI_CACHE_FROM := $(BUILDX_CACHE_FROM) \
   	--cache-from type=registry,ref=$(GHCR_CI_CACHE_IMAGE)
-  BUILDX_CI_CACHE_TO := --cache-to type=registry,ref=$(GHCR_CI_CACHE_IMAGE),mode=max
+  BUILDX_CI_CACHE_TO := \
+  	--cache-to type=registry,ref=$(GHCR_CI_CACHE_IMAGE),mode=max,ignore-error=true
 else
   BUILDX_CACHE_FROM :=
   BUILDX_CACHE_TO :=
@@ -109,10 +114,14 @@ docker-rebuild:
 		2>&1 | tee $(REBUILD_LOGFILE)
 
 # LOCAL CI PIPELINE
-.PHONY: ci-all ci-only-checks
+.PHONY: ci-all ci-checks-only ci-linting ci-sast ci-coverage ci-unit-tests \
+	ci-pipeline-lint
 
-ci-all: docker-build docker-build-ci ci-linting ci-sast ci-coverage ci-unit-tests ci-integration-tests
-ci-checks-only: ci-linting ci-sast ci-coverage ci-unit-tests ci-integration-tests
+## All CI checks on freshly built images, in the order CI reports them.
+ci-all: docker-build docker-build-ci ci-checks-only
+
+## All CI checks on the images already built.
+ci-checks-only: ci-pipeline-lint ci-sast ci-linting ci-unit-tests ci-coverage
 
 ci-linting:
 	$(DOCKER_COMMAND) compose --profile ci run --rm ci \
@@ -158,6 +167,26 @@ ci-unit-tests:
 ## ci-integration-tests:
 ## 	$(DOCKER_COMMAND) compose --profile ci run --rm ci \
 ## 		Rscript -e "testthat::test_dir('tests/integration')"
+
+## Pipeline linters, each pinned by digest (refresh: docs/ci-cd.md,
+## "Refresh a pinned tool image"). They read the repository read-only.
+ACTIONLINT_IMAGE := rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+ZIZMOR_IMAGE := ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+HADOLINT_IMAGE := hadolint/hadolint:v2.17.0@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569
+SHELLCHECK_IMAGE := koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+LINT_MOUNT := --volume "$(CURDIR):/repo:ro" --workdir /repo
+
+## Lints workflows (actionlint, zizmor), the Dockerfile (hadolint) and shell
+## scripts (ShellCheck). zizmor runs offline: no GitHub token is needed.
+ci-pipeline-lint:
+	$(DOCKER_COMMAND) run --rm $(LINT_MOUNT) $(ACTIONLINT_IMAGE) \
+		2>&1 | tee ci_pipeline_lint.log
+	$(DOCKER_COMMAND) run --rm $(LINT_MOUNT) $(ZIZMOR_IMAGE) --offline . \
+		2>&1 | tee -a ci_pipeline_lint.log
+	$(DOCKER_COMMAND) run --rm $(LINT_MOUNT) $(HADOLINT_IMAGE) hadolint Dockerfile \
+		2>&1 | tee -a ci_pipeline_lint.log
+	$(DOCKER_COMMAND) run --rm $(LINT_MOUNT) $(SHELLCHECK_IMAGE) scripts/*.sh \
+		2>&1 | tee -a ci_pipeline_lint.log
 
 # DOCKER RUN
 .PHONY: run-bash run-r ssh-tunnel-open ssh-tunnel-close run-app 

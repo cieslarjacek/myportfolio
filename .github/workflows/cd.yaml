@@ -114,7 +114,10 @@ jobs:
       contents: read
       packages: write
     uses: ./.github/workflows/cd-deploy.yaml
-    secrets: inherit
+    secrets:
+      SERVER_HOST: ${{ secrets.SERVER_HOST }}
+      SERVER_USER: ${{ secrets.SERVER_USER }}
+      SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
     with:
       environment: dev
       version: ${{ needs.validate.outputs.version }}
@@ -132,7 +135,10 @@ jobs:
       contents: read
       packages: write
     uses: ./.github/workflows/cd-deploy.yaml
-    secrets: inherit
+    secrets:
+      SERVER_HOST: ${{ secrets.SERVER_HOST }}
+      SERVER_USER: ${{ secrets.SERVER_USER }}
+      SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
     with:
       environment: test
       version: ${{ needs.validate.outputs.version }}
@@ -148,7 +154,10 @@ jobs:
       contents: read
       packages: write
     uses: ./.github/workflows/cd-deploy.yaml
-    secrets: inherit
+    secrets:
+      SERVER_HOST: ${{ secrets.SERVER_HOST }}
+      SERVER_USER: ${{ secrets.SERVER_USER }}
+      SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
     with:
       environment: prod
       version: ${{ needs.validate.outputs.version }}
