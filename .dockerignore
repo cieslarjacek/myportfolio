@@ -1,17 +1,10 @@
-# General
-Makefile
-*.log
-
-# Docker
-Dockerfile
-
-# Git
-.git
-.gitignore
-
-# R
-.Rhistory
-.RData
-.Rproj.user
-renv/library
-renv/staging
+# Allow-list: the build context holds only what the Dockerfile copies.
+# Everything else (tests, CI workflows, *.env files, .git) stays out.
+*
+!DESCRIPTION
+!NAMESPACE
+!R/
+!ci/r_packages.R
+!inst/
+!man/
+!renv.lock
