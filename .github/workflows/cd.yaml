@@ -18,31 +18,35 @@ concurrency:
   cancel-in-progress: false
 
 # Workflow-level default. Every scope not named here becomes "none", so each
-# job that calls "cd-deploy.yaml" must grant the scopes that job needs.
+# job grants only the scopes it needs.
 permissions:
   contents: read
 
-# Pipeline logic:
-#   CI merges feature/* >>> develop        : auto-deploy to DEV
-#   CI merges bugfix/*  >>> release/X.X.X  : auto-deploy to TEST
-#   CI merges hotfix/*  >>> release/X.X.X  : auto-deploy to TEST
-#   Manual trigger (dev)                   : redeploy develop to DEV (run on develop only)
-#   Manual trigger (test, prod)            : promote to TEST or PROD
+env:
+  # The Makefile switches to plain "docker" and the GHCR cache when CI is set.
+  CI: true
+
+# Pipeline logic (build once, then verify before every deploy):
+#   Merge into develop           : build, scan, push, attest myportfolio-dev, deploy DEV
+#   Merge into release/X.X.X     : build, scan, push, attest myportfolio-test, deploy TEST
+#   Manual trigger (dev, test)   : redeploy the attested image of the ref's version
+#                                  (dev: on develop only); nothing is rebuilt
+#   Manual trigger (prod)        : copy the attested TEST image to myportfolio-prod
+#                                  inside the registry (same digest), deploy PROD
 #
 # Vault token renewal is NOT part of this pipeline. The server renews its own
 # token daily via vault-renew-app-token.timer, so no Vault credential is held
 # in GitHub.
 
 jobs:
-  # 0. Validate and extract version
   validate:
     name: Validate version
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 5
     outputs:
-      version: ${{ steps.vars.outputs.version }}
       app_name: ${{ steps.vars.outputs.app_name }}
+      env_name: ${{ steps.vars.outputs.env_name }}
+      version: ${{ steps.vars.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,63 +60,198 @@ jobs:
           INPUT_ENV: ${{ github.event.inputs.environment }}
         run: |
           set -euo pipefail
-          APP_NAME=$(grep '^Package:' DESCRIPTION | cut -d ' ' -f2)
-          VERSION=$(grep '^Version:' DESCRIPTION | cut -d ' ' -f2)
+          app_name=$(grep '^Package:' DESCRIPTION | cut -d ' ' -f2)
+          version=$(grep '^Version:' DESCRIPTION | cut -d ' ' -f2)
 
-          # Target environment: the dispatch input wins; otherwise the pushed branch decides.
-          # Checking the branch first would validate a TEST/PROD dispatch run on develop
-          # with the DEV rule and accept X.X.X.XXXX.
+          # Target environment: the dispatch input wins; otherwise the pushed
+          # branch decides. Checking the branch first would validate a
+          # TEST/PROD dispatch run on develop with the DEV rule.
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            TARGET_ENV="$INPUT_ENV"
+            env_name="$INPUT_ENV"
           elif [[ "$REF_NAME" == "develop" ]]; then
-            TARGET_ENV="dev"
-          elif [[ "$REF_NAME" =~ ^release/.+ ]]; then
-            TARGET_ENV="test"
+            env_name="dev"
+          elif [[ "$REF_NAME" == release/* ]]; then
+            env_name="test"
           else
-            echo "No deploy target for ref '${REF_NAME}'"
+            echo "::error::No deploy target for ref '${REF_NAME}'."
             exit 1
           fi
 
-          # DEV images are built from develop only; any other ref would read the wrong DESCRIPTION.
-          if [[ "$TARGET_ENV" == "dev" && "$REF_NAME" != "develop" ]]; then
-            echo "DEV deploys must run on 'develop' (got '${REF_NAME}')"
+          # DEV images come from develop only; any other ref has another DESCRIPTION.
+          if [[ "$env_name" == "dev" && "$REF_NAME" != "develop" ]]; then
+            echo "::error::DEV deploys must run on 'develop' (got '${REF_NAME}')."
             exit 1
           fi
 
-          # Version rule per target environment: DEV X.X.X or X.X.X.XXXX, TEST/PROD X.X.X.
-          case "$TARGET_ENV" in
+          # DEV accepts both formats: develop carries X.X.X after a release
+          # back-merge. TEST and PROD accept release versions only.
+          case "$env_name" in
             dev)
-              VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'
-              VERSION_RULE='X.X.X or X.X.X.XXXX'
+              bash scripts/check-version.sh release "$version" 2>/dev/null \
+                || bash scripts/check-version.sh development "$version"
               ;;
-            test|prod)
-              VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+$'
-              VERSION_RULE='X.X.X'
+            test | prod)
+              bash scripts/check-version.sh release "$version"
               ;;
             *)
-              echo "Unknown target environment '${TARGET_ENV}'"
+              echo "::error::Unknown target environment '${env_name}'."
               exit 1
               ;;
           esac
-          if ! grep -qE "$VERSION_PATTERN" <<< "$VERSION"; then
-            echo "Invalid version: '${VERSION}' - ${TARGET_ENV^^} requires ${VERSION_RULE} format"
-            exit 1
-          fi
 
-          echo "app_name=${APP_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}"   >> "$GITHUB_OUTPUT"
-          echo "Version '${VERSION}' for '${APP_NAME}' is valid for ${TARGET_ENV}."
+          {
+            echo "app_name=${app_name}"
+            echo "env_name=${env_name}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
 
-  # 1. Deploy to DEV (auto on merge to develop, or manual redeploy)
-  deploy-dev:
-    name: Deploy to DEV
-    needs: [validate]
-    if: |
-      (github.event_name == 'push' && github.ref_name == 'develop') ||
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev')
+  # Merges only: build the image once, gate it on Trivy, push it and attest
+  # provenance and SBOM. Deploy jobs verify these attestations.
+  build-image:
+    name: Build, scan and attest image
+    needs: validate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
-      packages: write
+      packages: write # image push, GHCR layer cache, attestations in the registry
+      id-token: write # OIDC token that signs the attestations
+      attestations: write
+    env:
+      APP_NAME: ${{ needs.validate.outputs.app_name }}
+      ENV_NAME: ${{ needs.validate.outputs.env_name }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      REGISTRY_OWNER: ${{ github.repository_owner }}
+      COMMIT_SHA: ${{ github.sha }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and scan image
+        uses: ./.github/actions/build-and-scan
+        with:
+          env-name: ${{ needs.validate.outputs.env_name }}
+          log-retention-days: ${{ vars.LOG_RETENTION_PERIOD }}
+
+      - name: Push image
+        id: push
+        run: |
+          set -euo pipefail
+          image_name="${APP_NAME}-${ENV_NAME}"
+          repository="ghcr.io/${REGISTRY_OWNER}/${image_name}"
+          for tag in "$VERSION" "sha-${COMMIT_SHA}"; do
+            docker tag "$image_name" "${repository}:${tag}"
+            docker push "${repository}:${tag}"
+          done
+          # The registry's digest is what attestations and deploys refer to.
+          digest=$(docker buildx imagetools inspect "${repository}:${VERSION}" \
+            | awk '/^Digest:/ {print $2; exit}')
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not read the digest of ${repository}:${VERSION}."
+            exit 1
+          fi
+          echo "repository=${repository}" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "Pushed ${repository}:${VERSION} as ${digest}"
+
+      - name: Generate SBOM
+        run: make ci-sbom ENV_NAME="$ENV_NAME"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          # Storage records need an organization-owned repository.
+          create-storage-record: false
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+  # Manual PROD only: copy the verified TEST image to myportfolio-prod inside
+  # the registry. Same digest, so the TEST attestations cover it; no pull.
+  promote-to-prod:
+    name: Promote TEST image to PROD
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write # tag myportfolio-prod
+      attestations: read
+    env:
+      APP_NAME: ${{ needs.validate.outputs.app_name }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      REGISTRY_OWNER: ${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify TEST image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/verify-image.sh \
+            "ghcr.io/${REGISTRY_OWNER}/${APP_NAME}-test:${VERSION}" > test_digest.txt
+
+      - name: Copy TEST image to PROD
+        run: |
+          set -euo pipefail
+          source_digest=$(cat test_digest.txt)
+          source="ghcr.io/${REGISTRY_OWNER}/${APP_NAME}-test@${source_digest}"
+          target="ghcr.io/${REGISTRY_OWNER}/${APP_NAME}-prod:${VERSION}"
+          docker buildx imagetools create --tag "$target" "$source"
+          target_digest=$(docker buildx imagetools inspect "$target" \
+            | awk '/^Digest:/ {print $2; exit}')
+          if [[ "$target_digest" != "$source_digest" ]]; then
+            echo "::error::${target} is ${target_digest}, expected ${source_digest}."
+            exit 1
+          fi
+          echo "Promoted ${source} to ${target}"
+
+  # Each deploy job runs after the build (merges) or the promotion (PROD), or
+  # right after validation (manual DEV/TEST redeploy).
+  deploy-dev:
+    name: Deploy to DEV
+    needs: [validate, build-image]
+    if: |
+      !cancelled() && needs.validate.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.build-image.result) &&
+      needs.validate.outputs.env_name == 'dev'
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     uses: ./.github/workflows/cd-deploy.yaml
     secrets:
       SERVER_HOST: ${{ secrets.SERVER_HOST }}
@@ -124,16 +263,17 @@ jobs:
       app_name: ${{ needs.validate.outputs.app_name }}
       app_url: ${{ vars.APP_DEV_URL }}
 
-  # 2. Deploy to TEST (auto on merge to release/X.X.X, or manual)
   deploy-test:
     name: Deploy to TEST
-    needs: [validate]
+    needs: [validate, build-image]
     if: |
-      (github.event_name == 'push' && startsWith(github.ref_name, 'release/')) ||
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'test')
+      !cancelled() && needs.validate.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.build-image.result) &&
+      needs.validate.outputs.env_name == 'test'
     permissions:
       contents: read
-      packages: write
+      packages: read
+      attestations: read
     uses: ./.github/workflows/cd-deploy.yaml
     secrets:
       SERVER_HOST: ${{ secrets.SERVER_HOST }}
@@ -145,14 +285,13 @@ jobs:
       app_name: ${{ needs.validate.outputs.app_name }}
       app_url: ${{ vars.APP_TEST_URL }}
 
-  # 3. Promote to PROD (manual only, retags from test)
   deploy-prod:
     name: Deploy to PROD
-    needs: [validate]
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    needs: [validate, promote-to-prod]
     permissions:
       contents: read
-      packages: write
+      packages: read
+      attestations: read
     uses: ./.github/workflows/cd-deploy.yaml
     secrets:
       SERVER_HOST: ${{ secrets.SERVER_HOST }}
@@ -163,4 +302,3 @@ jobs:
       version: ${{ needs.validate.outputs.version }}
       app_name: ${{ needs.validate.outputs.app_name }}
       app_url: ${{ vars.APP_PROD_URL }}
-      source_env: test
