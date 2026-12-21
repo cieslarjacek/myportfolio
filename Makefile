@@ -114,8 +114,8 @@ docker-rebuild:
 		2>&1 | tee $(REBUILD_LOGFILE)
 
 # LOCAL CI PIPELINE
-.PHONY: ci-all ci-checks-only ci-linting ci-sast ci-coverage ci-unit-tests \
-	ci-pipeline-lint
+.PHONY: ci-all ci-checks-only ci-linting ci-sast ci-sbom ci-coverage \
+	ci-unit-tests ci-pipeline-lint
 
 ## All CI checks on freshly built images, in the order CI reports them.
 ci-all: docker-build docker-build-ci ci-checks-only
@@ -152,6 +152,19 @@ ci-sast:
 ##	$(DOCKER_COMMAND) compose --profile ci run --rm ci \
 ##		Rscript $(APP_MAIN_DIR)/ci/sast.R \
 ##		2>&1 | tee -a $(SAST_LOGFILE)
+
+## CycloneDX SBOM of the image (CD attests it). Same pinned Trivy image as
+## ci-sast; the file is written to the repository root.
+SBOM_FILE := sbom.cdx.json
+
+ci-sbom:
+	$(DOCKER_COMMAND) run --rm \
+		-v /var/run/docker.sock:/var/run/docker.sock \
+		-v "$(CURDIR):/output" \
+		$(TRIVY_IMAGE) image \
+		--format cyclonedx \
+		--output /output/$(SBOM_FILE) \
+		$(IMAGE_NAME)
 
 ci-coverage:
 	$(DOCKER_COMMAND) compose --profile ci run --rm ci \

@@ -37,6 +37,7 @@ One `Dockerfile`, five stages, each with one purpose:
 | `make docker-build-ci` | Builds the `ci` target as `myportfolio-ci`. |
 | `make ci-linting`, `make ci-unit-tests`, `make ci-coverage` | Run the R checks in the `ci` image. |
 | `make ci-sast` | Scans `myportfolio-dev` with Trivy. |
+| `make ci-sbom` | Writes the CycloneDX SBOM of `myportfolio-dev` to `sbom.cdx.json` (git-ignored); CD attests this file. |
 | `make ci-pipeline-lint` | Lints workflows (actionlint, zizmor), the `Dockerfile` (hadolint) and `scripts/*.sh` (ShellCheck). |
 | `make ci-checks-only` | All of the checks above, on the images already built. |
 | `make ci-all` | Builds both images, then runs `ci-checks-only`. |
@@ -159,12 +160,13 @@ Runs on pull requests into `develop` and `release/X.X.X`.
 
 ### Branch rules
 
-| Source branch | Target | Jobs | Version format | Pushes |
-|---|---|---|---|---|
-| `feature/*` | `develop` | all | `X.X.X.XXXX` | `myportfolio-dev` |
-| `dependabot/*` | `develop` | all except "Push image" | `X.X.X.XXXX` | nothing |
-| `release/*` | `develop` | "Check pull request" only | `X.X.X` | nothing |
-| `bugfix/*`, `hotfix/*` | `release/X.X.X` | all | `X.X.X` | `myportfolio-test` |
+| Source branch | Target | Jobs | Version format |
+|---|---|---|---|
+| `feature/*`, `dependabot/*` | `develop` | all | `X.X.X.XXXX` |
+| `release/*` | `develop` | "Check pull request" only | `X.X.X` |
+| `bugfix/*`, `hotfix/*` | `release/X.X.X` | all | `X.X.X` |
+
+CI pushes no image; CD builds the image after the merge.
 
 Any other source branch fails "Check pull request". The version check is
 `scripts/check-version.sh <development|release> <version>`.
@@ -181,9 +183,6 @@ Any other source branch fails "Check pull request". The version check is
       `make ci-unit-tests` and `make ci-coverage`. Each check runs even if
       an earlier one failed. Logs: artifact `r-checks-log`.
    3. **Lint pipeline**: `make ci-pipeline-lint`.
-3. **Push image**: after all three pass, rebuilds `runtime` from the layer
-   cache and pushes `:<version>`, `:<commit>` and `:latest`. CD deploys
-   that image after the merge. (Temporary: CD will build the image itself.)
 
 The unit-test gate (`ci/unittests.R`) runs the whole testthat suite with
 `NOT_CRAN=true`, so snapshot tests run too. It fails on any failed test or
@@ -215,7 +214,8 @@ branch protection rules (Settings, Branches) to the new names.
 
 1. `github-actions` (grouped) and `docker` (base image digest; patch
    updates only) run weekly, with a 7-day cooldown after each release.
-2. Dependabot pull requests run every check but push no image.
+2. Dependabot pull requests run every check. Their token is read-only, so
+   the registry cache export is skipped (`ignore-error=true`).
 
 ### Bump TruffleHog
 
@@ -253,3 +253,75 @@ docker run --rm "hadolint/hadolint:v2.17.0@sha256:<digest>" hadolint --version
 
 Update the pin, run `make ci-pipeline-lint`, and fix or explain any new
 finding in the same change. zizmor's settings are in `.github/zizmor.yml`.
+
+## CD pipeline (`cd.yaml`, `cd-deploy.yaml`)
+
+The image is built once, on the merge, and every deploy checks that it is
+that image before it runs it.
+
+### Triggers
+
+| Event | Version format | What runs |
+|---|---|---|
+| Push to `develop` | `X.X.X.XXXX` or `X.X.X` | build, scan, push, attest `myportfolio-dev`; deploy DEV |
+| Push to `release/**` | `X.X.X` | build, scan, push, attest `myportfolio-test`; deploy TEST |
+| Manual, `dev` (on `develop` only) | as above | verify and redeploy `myportfolio-dev:<version>`; no build |
+| Manual, `test` | `X.X.X` | verify and redeploy `myportfolio-test:<version>`; no build |
+| Manual, `prod` | `X.X.X` | verify `myportfolio-test:<version>`, copy it to `myportfolio-prod:<version>`, deploy PROD |
+
+`<version>` is the `Version:` in `DESCRIPTION` on the ref the run starts
+from. A manual run therefore deploys the image that the last merge of that
+version built.
+
+### Jobs
+
+1. **Validate version**: target environment (dispatch input, else the
+   branch), and the version format via `scripts/check-version.sh`.
+2. **Build, scan and attest image** (pushes only):
+   1. The composite action `.github/actions/build-and-scan` (the same Trivy
+      gate as CI).
+   2. Pushes `:<version>` and `:sha-<commit>`. There is no `:latest`: every
+      deploy names a version. Pushing the same version again moves the tag
+      to the new digest.
+   3. `make ci-sbom`, then `actions/attest` twice on the pushed digest: SLSA
+      build provenance, and the CycloneDX SBOM. Both are signed with the
+      job's OIDC token (Sigstore) and stored in GHCR next to the image.
+3. **Promote TEST image to PROD** (manual `prod` only): verifies the TEST
+   image, then `docker buildx imagetools create` copies it to
+   `myportfolio-prod:<version>` inside the registry. The digest stays the
+   same, so the TEST attestations cover the PROD image; the job fails if the
+   digests differ.
+4. **Deploy to DEV/TEST/PROD** (`cd-deploy.yaml`): verifies the image's
+   attestations with `scripts/verify-image.sh`, then runs the deploy over
+   SSH. A failed verification stops the deploy before SSH.
+
+### Attestations
+
+`scripts/verify-image.sh <ghcr.io/owner/name:tag>` resolves the tag to its
+digest, checks both attestations with `gh attestation verify`
+(`--signer-workflow` pins them to this repository's `cd.yaml`), and prints
+the digest. Check an image by hand:
+
+```bash
+image=ghcr.io/cieslarjacek/myportfolio-test
+digest=$(docker buildx imagetools inspect "$image:<version>" | awk '/^Digest:/ {print $2; exit}')
+# Build provenance: which workflow run, commit and ref built this digest.
+gh attestation verify "oci://$image@$digest" --repo cieslarjacek/myportfolio \
+  --signer-workflow cieslarjacek/myportfolio/.github/workflows/cd.yaml
+# SBOM: the attested component list (CycloneDX).
+gh attestation verify "oci://$image@$digest" --repo cieslarjacek/myportfolio \
+  --predicate-type https://cyclonedx.org/bom --format json \
+  --jq '.[0].verificationResult.statement.predicate.components | length'
+```
+
+1. Images pushed before build-once CD have no attestations, so a manual
+   redeploy of such a version fails at "Verify image attestations". Merge
+   a new version (or re-push that version from its branch) to get an
+   attested image.
+2. Trivy's SBOM lists the Ubuntu packages and other files it recognises;
+   it has no analyzer for the installed R library, so R packages are
+   not listed. `renv.lock` (attested as part of the source commit) remains
+   the record of R package versions.
+3. Attestations are not written to GitHub's storage records
+   (`create-storage-record: false`): those need an organization-owned
+   repository.

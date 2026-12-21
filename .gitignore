@@ -15,3 +15,6 @@
 
 # FTP
 sftp.json
+
+# Supply chain
+sbom.cdx.json

@@ -11,8 +11,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref }}
   cancel-in-progress: true
 
-# Least-privilege default. Jobs that write the GHCR layer cache or push the
-# image raise it to "packages: write" locally.
+# Least-privilege default. Jobs that write the GHCR layer cache raise it to
+# "packages: write" locally. CI pushes no image: CD builds it after the merge.
 permissions:
   contents: read
 
@@ -21,14 +21,14 @@ env:
   CI: true
 
 # Pipeline logic (source branch >>> target branch):
-#   feature/*    >>> develop       : all checks, version X.X.X.XXXX, push myportfolio-dev
-#   dependabot/* >>> develop       : all checks, no push (the version is not bumped)
-#   release/*    >>> develop       : "Check pull request" only, version X.X.X, no push
-#   bugfix/*     >>> release/X.X.X : all checks, version X.X.X, push myportfolio-test
-#   hotfix/*     >>> release/X.X.X : all checks, version X.X.X, push myportfolio-test
+#   feature/*    >>> develop       : all checks, version X.X.X.XXXX
+#   dependabot/* >>> develop       : all checks, version X.X.X.XXXX
+#   release/*    >>> develop       : "Check pull request" only, version X.X.X
+#   bugfix/*     >>> release/X.X.X : all checks, version X.X.X
+#   hotfix/*     >>> release/X.X.X : all checks, version X.X.X
 #
 # After "Check pull request", three jobs run in parallel: "Build and scan
-# image", "Run R checks" and "Lint pipeline". "Push image" waits for all three.
+# image", "Run R checks" and "Lint pipeline".
 
 jobs:
   check-pull-request:
@@ -38,7 +38,6 @@ jobs:
     outputs:
       env_name: ${{ steps.target.outputs.env_name }}
       run_checks: ${{ steps.target.outputs.run_checks }}
-      push_image: ${{ steps.target.outputs.push_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,15 +54,14 @@ jobs:
         run: |
           set -euo pipefail
           run_checks=true
-          push_image=true
           if [[ "$BASE" == "develop" ]]; then
             env_name="dev"
             stage="development"
             case "$BRANCH" in
               feature/*) ;;
-              dependabot/*) push_image=false ;;
+              dependabot/*) ;;
               # Back-merge of a finished release: its version is X.X.X.
-              release/*) stage="release"; run_checks=false; push_image=false ;;
+              release/*) stage="release"; run_checks=false ;;
               *)
                 echo "::error::PRs into 'develop' must come from 'feature/*', 'release/*' or 'dependabot/*'."
                 exit 1
@@ -85,7 +83,6 @@ jobs:
             echo "env_name=${env_name}"
             echo "stage=${stage}"
             echo "run_checks=${run_checks}"
-            echo "push_image=${push_image}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check version format
@@ -203,51 +200,3 @@ jobs:
 
       - name: Lint workflows, Dockerfile and shell scripts
         run: make ci-pipeline-lint
-
-  # Temporary: CD deploys the image this job pushes. It moves to CD (build
-  # once after merge, with attestations) in a later change.
-  push-image:
-    name: Push image
-    needs: [check-pull-request, build-and-scan-image, run-r-checks, lint-pipeline]
-    if: needs.check-pull-request.outputs.push_image == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write # image push and GHCR layer cache
-    env:
-      ENV_NAME: ${{ needs.check-pull-request.outputs.env_name }}
-      REGISTRY_OWNER: ${{ github.repository_owner }}
-      COMMIT_SHA: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Rebuilds from the layer cache that "Build and scan image" just wrote
-      # (after a cold rebuild, the scanned layers), instead of passing the
-      # image between jobs as an artifact.
-      - name: Build image from cache
-        run: make docker-build ENV_NAME="$ENV_NAME"
-
-      - name: Tag and push image
-        run: |
-          set -euo pipefail
-          app_name=$(grep '^Package:' DESCRIPTION | cut -d ' ' -f2)
-          app_version=$(grep '^Version:' DESCRIPTION | cut -d ' ' -f2)
-          image_name="${app_name}-${ENV_NAME}"
-          target="ghcr.io/${REGISTRY_OWNER}/${image_name}"
-          for tag in "$app_version" "$COMMIT_SHA" latest; do
-            docker tag "$image_name" "${target}:${tag}"
-            docker push "${target}:${tag}"
-          done

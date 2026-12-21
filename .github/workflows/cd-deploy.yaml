@@ -19,11 +19,6 @@ on:
         description: "Public URL of the environment"
         required: true
         type: string
-      source_env:
-        description: "Source environment to retag from (PROD only - retags from test)"
-        required: false
-        type: string
-        default: ""
     secrets:
       SERVER_HOST:
         required: true
@@ -40,9 +35,11 @@ jobs:
   deploy:
     name: Deploy to ${{ inputs.environment }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
-      packages: write
+      packages: read
+      attestations: read
     environment:
       name: ${{ inputs.environment }}
       url: ${{ inputs.app_url }}
@@ -50,7 +47,6 @@ jobs:
       APP_NAME: ${{ inputs.app_name }}
       DEPLOY_ENV: ${{ inputs.environment }}
       DEPLOY_VERSION: ${{ inputs.version }}
-      SOURCE_ENV: ${{ inputs.source_env }}
     steps:
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -59,44 +55,24 @@ jobs:
           username: ${{ env.REGISTRY_USER }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Confirm deployment target
-        run: |
-          echo "Deploying '${APP_NAME}-${DEPLOY_ENV}:${DEPLOY_VERSION}' to ${DEPLOY_ENV}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # DEV + TEST - image pushed directly by CI, just verify it exists
-      - name: Verify image exists in GHCR
-        if: inputs.source_env == ''
+      # Right before the deploy: the tag must point to an image with build
+      # provenance and SBOM attestations from this repository's CD workflow.
+      # The server pulls by tag, so this also catches a tag moved after the
+      # build. (Deploying by digest would need deploy-app to accept one.)
+      - name: Verify image attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          docker pull "${REGISTRY}/${REGISTRY_USER}/${APP_NAME}-${DEPLOY_ENV}:${DEPLOY_VERSION}" \
-            || (echo "Image not found in GHCR - ensure the CI pipeline completed successfully" && exit 1)
+          set -euo pipefail
+          image_ref="${REGISTRY}/${REGISTRY_USER}/${APP_NAME}-${DEPLOY_ENV}:${DEPLOY_VERSION}"
+          digest=$(bash scripts/verify-image.sh "$image_ref")
+          echo "Deploying ${image_ref} (${digest}) to ${DEPLOY_ENV}"
 
-      # PROD only - verify source (test) image exists, check version label, retag and push
-      - name: Verify TEST image exists in GHCR
-        if: inputs.source_env != ''
-        run: |
-          docker pull "${REGISTRY}/${REGISTRY_USER}/${APP_NAME}-${SOURCE_ENV}:${DEPLOY_VERSION}" \
-            || (echo "Version ${DEPLOY_VERSION} not found in ${SOURCE_ENV} - deploy to TEST first" && exit 1)
-
-      - name: Verify version label matches
-        if: inputs.source_env != ''
-        run: |
-          IMAGE="${REGISTRY}/${REGISTRY_USER}/${APP_NAME}-${SOURCE_ENV}:${DEPLOY_VERSION}"
-          LABEL_VERSION=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "${IMAGE}")
-          if [ "${LABEL_VERSION}" != "${DEPLOY_VERSION}" ]; then
-            echo "Version label mismatch: image has '${LABEL_VERSION}', expected '${DEPLOY_VERSION}'"
-            exit 1
-          fi
-          echo "Version label verified: ${LABEL_VERSION}"
-
-      - name: Retag from TEST and push as PROD
-        if: inputs.source_env != ''
-        run: |
-          SOURCE="${REGISTRY}/${REGISTRY_USER}/${APP_NAME}-${SOURCE_ENV}:${DEPLOY_VERSION}"
-          TARGET="${REGISTRY}/${REGISTRY_USER}/${APP_NAME}-${DEPLOY_ENV}:${DEPLOY_VERSION}"
-          docker tag "${SOURCE}" "${TARGET}"
-          docker push "${TARGET}"
-
-      # All environments - trigger the deploy on the server.
+      # Trigger the deploy on the server.
       #
       # The deploy key is pinned to a forced command on the server
       # ("/usr/local/sbin/deploy-app"), which reads this string from
