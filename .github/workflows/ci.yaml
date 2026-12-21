@@ -23,7 +23,7 @@ env:
 # Pipeline logic (source branch >>> target branch):
 #   feature/*    >>> develop       : all checks, version X.X.X.XXXX, push myportfolio-dev
 #   dependabot/* >>> develop       : all checks, no push (the version is not bumped)
-#   release/*    >>> develop       : "Check pull request" only, no push
+#   release/*    >>> develop       : "Check pull request" only, version X.X.X, no push
 #   bugfix/*     >>> release/X.X.X : all checks, version X.X.X, push myportfolio-test
 #   hotfix/*     >>> release/X.X.X : all checks, version X.X.X, push myportfolio-test
 #
@@ -62,7 +62,8 @@ jobs:
             case "$BRANCH" in
               feature/*) ;;
               dependabot/*) push_image=false ;;
-              release/*) run_checks=false; push_image=false ;;
+              # Back-merge of a finished release: its version is X.X.X.
+              release/*) stage="release"; run_checks=false; push_image=false ;;
               *)
                 echo "::error::PRs into 'develop' must come from 'feature/*', 'release/*' or 'dependabot/*'."
                 exit 1
@@ -88,7 +89,6 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Check version format
-        if: steps.target.outputs.run_checks == 'true'
         env:
           STAGE: ${{ steps.target.outputs.stage }}
         run: |

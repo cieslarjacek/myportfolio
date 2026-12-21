@@ -163,7 +163,7 @@ Runs on pull requests into `develop` and `release/X.X.X`.
 |---|---|---|---|---|
 | `feature/*` | `develop` | all | `X.X.X.XXXX` | `myportfolio-dev` |
 | `dependabot/*` | `develop` | all except "Push image" | `X.X.X.XXXX` | nothing |
-| `release/*` | `develop` | "Check pull request" only | not checked | nothing |
+| `release/*` | `develop` | "Check pull request" only | `X.X.X` | nothing |
 | `bugfix/*`, `hotfix/*` | `release/X.X.X` | all | `X.X.X` | `myportfolio-test` |
 
 Any other source branch fails "Check pull request". The version check is
