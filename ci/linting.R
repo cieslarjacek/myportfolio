@@ -1,4 +1,7 @@
 message("Running LINT check...")
+# The CI image does not install the package, so load it from the
+# mounted source first.
+pkgload::load_all(quiet = TRUE)
 out <- lintr::lint_package()
 issue_count <- length(out)
 

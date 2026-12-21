@@ -76,7 +76,7 @@ jobs:
         if: inputs.source_env != ''
         run: |
           IMAGE=${{ env.REGISTRY }}/${{ env.REGISTRY_USER }}/${{ inputs.app_name }}-${{ inputs.source_env }}:${{ inputs.version }}
-          LABEL_VERSION=$(docker inspect --format '{{ index .Config.Labels "version" }}' ${IMAGE})
+          LABEL_VERSION=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' ${IMAGE})
           if [ "${LABEL_VERSION}" != "${{ inputs.version }}" ]; then
             echo "Version label mismatch: image has '${LABEL_VERSION}', expected '${{ inputs.version }}'"
             exit 1

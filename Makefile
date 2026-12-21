@@ -6,13 +6,11 @@ SHELL := /bin/bash
 ENV_NAME := dev
 ENV_FILE := $(ENV_NAME).env
 ENV_VALUE = scripts/env-value.sh $(ENV_FILE)
-GIT_USER := $(shell git config --global user.email)
 
 APP_MAIN_DIR := /app
 APP_NAME := $(shell grep '^Package:' DESCRIPTION | cut -d ' ' -f2)
 APP_VERSION := $(shell grep '^Version:' DESCRIPTION | cut -d ' ' -f2)
-R_VERSION := $(shell jq -r '.R.Version' renv.lock)
-RENV_VERSION := $(shell jq -r '.Packages.renv.Version' renv.lock)
+GIT_COMMIT := $(shell git rev-parse HEAD)
 
 # DOCKER BUILD SETUP
 IMAGE_NAME := $(APP_NAME)-$(ENV_NAME)
@@ -29,17 +27,28 @@ else
   DOCKER_COMMAND := sudo -E docker
 endif
 
-## Locally BUILDX_CACHE_TO is empty, so behaviour is unchanged. In CI the result
-## is exported to the shared GHCR cache.
+## Locally the cache flags are empty, so builds use the local BuildKit cache.
+## In CI each target reads and writes its own shared GHCR cache; one ref per
+## target, because a cache export replaces the previous one at the same ref.
 ifdef CI
   GHCR_CACHE_IMAGE := \
   	ghcr.io/$(shell echo $$GITHUB_REPOSITORY)/$(IMAGE_NAME):buildcache
+  GHCR_CI_CACHE_IMAGE := $(GHCR_CACHE_IMAGE)-ci
   BUILDX_CACHE_FROM := --cache-from type=registry,ref=$(GHCR_CACHE_IMAGE)
   BUILDX_CACHE_TO := --cache-to type=registry,ref=$(GHCR_CACHE_IMAGE),mode=max
+  BUILDX_CI_CACHE_FROM := $(BUILDX_CACHE_FROM) \
+  	--cache-from type=registry,ref=$(GHCR_CI_CACHE_IMAGE)
+  BUILDX_CI_CACHE_TO := --cache-to type=registry,ref=$(GHCR_CI_CACHE_IMAGE),mode=max
 else
   BUILDX_CACHE_FROM :=
   BUILDX_CACHE_TO :=
+  BUILDX_CI_CACHE_FROM :=
+  BUILDX_CI_CACHE_TO :=
 endif
+
+BUILD_ARGS := \
+	--build-arg APP_VERSION=$(APP_VERSION) \
+	--build-arg GIT_COMMIT=$(GIT_COMMIT)
 
 ## Export variables for docker-compose.
 export APP_MAIN_DIR
@@ -48,52 +57,51 @@ export ENV_FILE
 export IMAGE_NAME
 
 # DOCKER BUILD
-## Production image (warm).
+## Production image (warm): target "runtime".
 ## Reuses cached layers - reads the cache, writes it back.
 docker-build:
 	@echo "Building Docker image $(IMAGE_NAME)..."
 	@echo "Logs: $(BUILD_LOGFILE)"
-	$(DOCKER_COMMAND) buildx build --rm \
+	$(DOCKER_COMMAND) buildx build \
 		--progress=plain \
+		--target runtime \
 		$(BUILDX_CACHE_FROM) \
 		$(BUILDX_CACHE_TO) \
-		--build-arg GIT_USER=$(GIT_USER) \
-		--build-arg APP_MAIN_DIR=$(APP_MAIN_DIR) \
-		--build-arg APP_NAME=$(APP_NAME) \
-		--build-arg APP_VERSION=$(APP_VERSION) \
-		--build-arg R_VERSION=$(R_VERSION) \
-		--build-arg RENV_VERSION=$(RENV_VERSION) \
+		$(BUILD_ARGS) \
 		--file $(DOCKERFILE) \
 		--tag $(IMAGE_NAME) \
 		--load \
 		. \
 		2>&1 | tee $(BUILD_LOGFILE)
 
-## CI image.
+## CI image: target "ci".
+## Shares the base and dependencies layers with the production image.
 docker-build-ci:
 	@echo "Building CI Docker image $(CI_IMAGE_NAME)..."
 	@echo "Logs: $(BUILD_LOGFILE)"
-	$(DOCKER_COMMAND) buildx use default
-	$(DOCKER_COMMAND) compose --profile ci build --pull=false ci \
+	$(DOCKER_COMMAND) buildx build \
+		--progress=plain \
+		--target ci \
+		$(BUILDX_CI_CACHE_FROM) \
+		$(BUILDX_CI_CACHE_TO) \
+		--file $(DOCKERFILE) \
+		--tag $(CI_IMAGE_NAME) \
+		--load \
+		. \
 		2>&1 | tee -a $(BUILD_LOGFILE)
 
-
-## Production image (cold).
+## Production image (cold): target "runtime".
 ## No cached layers - never reads it, writes it back.
 docker-rebuild:
 	@echo "Rebuilding Docker image $(IMAGE_NAME) with no cache..."
 	@echo "Logs: $(REBUILD_LOGFILE)"
-	$(DOCKER_COMMAND) buildx build --rm \
+	$(DOCKER_COMMAND) buildx build \
 		--no-cache \
 		--pull \
 		--progress=plain \
+		--target runtime \
 		$(BUILDX_CACHE_TO) \
-		--build-arg GIT_USER=$(GIT_USER) \
-		--build-arg APP_MAIN_DIR=$(APP_MAIN_DIR) \
-		--build-arg APP_NAME=$(APP_NAME) \
-		--build-arg APP_VERSION=$(APP_VERSION) \
-		--build-arg R_VERSION=$(R_VERSION) \
-		--build-arg RENV_VERSION=$(RENV_VERSION) \
+		$(BUILD_ARGS) \
 		--file $(DOCKERFILE) \
 		--tag $(IMAGE_NAME) \
 		--load \
@@ -111,14 +119,8 @@ ci-linting:
 		Rscript $(APP_MAIN_DIR)/ci/linting.R \
 		2>&1 | tee ci_linting.log
 
-## Refresh the pin by digest. Never pull `latest`: in March 2026 the 0.69.4-0.69.6
-## and `latest` tags carried malware (GHSA-69fq-xp46-6x23).
-##    for registry in docker.io/aquasec ghcr.io/aquasecurity public.ecr.aws/aquasecurity; do
-##       echo "--- $registry ---"
-##       docker buildx imagetools inspect "$registry/trivy:latest" | grep -m1 '^Digest:'
-##    done
-## All three must match, then:
-##   docker run --rm aquasec/trivy:<version>@<digest> --version
+## Refresh the pin by digest - never pull `latest`.
+## Refresh procedure: docs/ci-cd.md, "Refresh the Trivy image".
 TRIVY_IMAGE := aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
 
 ## CI pipeline uses "ci_sast_warm.log" and "ci_sast_cold.log".

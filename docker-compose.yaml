@@ -11,17 +11,21 @@ services:
       - "host.docker.internal:host-gateway"
     stop_signal: SIGINT
     stop_grace_period: 30s
+  # R check tooling (Dockerfile target "ci", built by "make docker-build-ci").
+  # The image holds no package source: the files the checks read are mounted,
+  # read-only except "tests" (testthat writes new snapshots there).
   ci:
-    build:
-      context: .
-      dockerfile: ci/Dockerfile.ci
-      args:
-        IMAGE_NAME: ${IMAGE_NAME}
-        APP_MAIN_DIR: ${APP_MAIN_DIR}
     image: ${CI_IMAGE_NAME}
     profiles:
       - ci
+    working_dir: ${APP_MAIN_DIR}
     volumes:
-      - ./ci:/app/ci
-      - ./.lintr:/app/.lintr
-      - ./tests:/app/tests
+      - ./DESCRIPTION:${APP_MAIN_DIR}/DESCRIPTION:ro
+      - ./NAMESPACE:${APP_MAIN_DIR}/NAMESPACE:ro
+      - ./R:${APP_MAIN_DIR}/R:ro
+      - ./inst:${APP_MAIN_DIR}/inst:ro
+      - ./man:${APP_MAIN_DIR}/man:ro
+      - ./ci:${APP_MAIN_DIR}/ci:ro
+      - ./.lintr:${APP_MAIN_DIR}/.lintr:ro
+      - ./.Rbuildignore:${APP_MAIN_DIR}/.Rbuildignore:ro
+      - ./tests:${APP_MAIN_DIR}/tests

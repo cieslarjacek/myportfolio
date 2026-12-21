@@ -15,3 +15,4 @@
 ^\.github$
 ^docker-compose\.yaml$
 ^[.]?air[.]toml$
+^docs$

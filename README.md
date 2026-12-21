@@ -84,6 +84,10 @@ What sets this project apart is its engineering approach. The app is structured 
 
 It is not possible to run the app locally without relevant ".env" files.
 
+The Docker image, the checks and the CI/CD pipelines are described in
+[docs/ci-cd.md](docs/ci-cd.md). Build the app image with `make docker-build`
+and the check image with `make docker-build-ci`.
+
 ---
 
 ## Project Structure
@@ -91,10 +95,10 @@ It is not possible to run the app locally without relevant ".env" files.
 ```
 ├── DESCRIPTION                        # Package metadata and dependencies
 ├── NAMESPACE                          # Exported functions (auto-generated)
-├── NEWS.md                            # Changelog
 ├── LICENSE / LICENSE.md               # License information
-├── Makefile                           # Dev workflow shortcuts (run, test, lint)
-├── Dockerfile                         # Container definition for deployment
+├── Makefile                           # Dev workflow shortcuts (build, run, checks)
+├── Dockerfile                         # Multi-stage image: app runtime and CI check targets
+├── docker-compose.yaml                # Local app and CI check containers
 ├── renv.lock                          # Exact dependency snapshot
 ├── renv/                              # Reproducible R environment
 ├── myportfolio.Rproj                  # RStudio project file
@@ -121,13 +125,19 @@ It is not possible to run the app locally without relevant ".env" files.
 │
 ├── tests/                             # Automated tests
 │
-├── ci/                                # CI pipeline scripts
-│   ├── unittests.R                    # Run unit tests
-│   ├── coverage.R                     # Code coverage report
-│   └── lint.R                         # Code linting (lintr)
+├── docs/                              # Developer documentation (Docker image, CI/CD)
+│
+├── ci/                                # CI check scripts (run in the CI image)
+│   ├── r_packages.R                   # Check tooling versions (lintr, testthat, covr, ...)
+│   ├── linting.R                      # Code linting (lintr)
+│   ├── custom_linters.R               # Security linters used by .lintr
+│   ├── coverage.R                     # Code coverage threshold
+│   ├── unittests.R                    # Unit tests
+│   └── sast.R                         # Dependency vulnerability scan (oysteR, disabled)
 │
 └── scripts/                           # Utility scripts
-    └── create_sftp_config.py          # SFTP configuration setup (Python)
+    ├── env-value.sh                   # Read one setting from an env file
+    └── ssh-tunnel.sh                  # Open/close the SSH tunnel for local runs
 ```
 
 ---
