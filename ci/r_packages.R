@@ -7,8 +7,8 @@
 # pkgload lets lintr's object_usage_linter (and testthat) load the package
 # source mounted at /app; the CI image does not install the package itself.
 ci_package_versions <- c(
-  covr = "3.6.5",
-  lintr = "3.3.0-1",
+  covr = "4.1.0",
+  lintr = "3.4.0",
   oysteR = "0.1.4",
   pkgload = "1.5.3",
   testthat = "3.3.2"
